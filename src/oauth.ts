@@ -495,6 +495,43 @@ function renderAuthorizationPage(
 </html>`;
 }
 
+// Google can chain redirects after the OAuth callback. Keep the initial
+// credential form submission same-origin and use a separate link navigation.
+const GOOGLE_OAUTH_CALLBACK_ORIGINS = new Set([
+  "https://oauth-redirect.googleusercontent.com",
+  "https://oauth-redirect-test.googleusercontent.com",
+  "https://oauth-redirect-sandbox.googleusercontent.com",
+]);
+
+function renderAuthorizationContinuation(target: URL): string {
+  return `<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>MCP 연결 승인 완료</title>
+  <style>
+    :root { color-scheme: dark; font-family: ui-sans-serif, system-ui, sans-serif; }
+    body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #0b1020; color: #e8ecf5; }
+    main { box-sizing: border-box; width: min(440px, calc(100vw - 40px)); padding: 28px; border: 1px solid #2a3550; border-radius: 16px; background: #121a2d; }
+    h1 { margin: 0 0 12px; font-size: 22px; }
+    p { color: #b8c1d8; line-height: 1.55; }
+    a { display: block; padding: 14px; border-radius: 9px; background: #5b8cff; color: #071126; text-align: center; text-decoration: none; font-weight: 700; }
+    a:focus-visible { outline: 3px solid white; outline-offset: 4px; }
+    small { display: block; margin-top: 14px; color: #8390aa; overflow-wrap: anywhere; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>HS2 인증 승인 완료</h1>
+    <p>아래 버튼을 눌러 Gemini로 돌아가 연결을 완료하세요. 승인 코드가 만료되기 전에 진행해 주세요.</p>
+    <a id="oauth-continue" href="${escapeHtml(target.href)}" rel="noreferrer" referrerpolicy="no-referrer">Gemini로 돌아가기</a>
+    <small>콜백 대상: ${escapeHtml(target.host)}</small>
+  </main>
+</body>
+</html>`;
+}
+
 export class RemoteDevOAuthProvider implements OAuthServerProvider {
   readonly clientsStore: PersistentOAuthStore;
   readonly issuerUrl: URL;
@@ -555,9 +592,11 @@ export class RemoteDevOAuthProvider implements OAuthServerProvider {
         : undefined;
 
     const redirectOrigin = new URL(params.redirectUri).origin;
+    const googleContinuation = GOOGLE_OAUTH_CALLBACK_ORIGINS.has(redirectOrigin);
+    const formAction = googleContinuation ? "'self'" : `'self' ${redirectOrigin}`;
     response.set({
       "Content-Security-Policy":
-        `default-src 'none'; style-src 'unsafe-inline'; form-action 'self' ${redirectOrigin}; base-uri 'none'; frame-ancestors 'none'`,
+        `default-src 'none'; style-src 'unsafe-inline'; form-action ${formAction}; base-uri 'none'; frame-ancestors 'none'`,
       "Referrer-Policy": "no-referrer",
       "X-Content-Type-Options": "nosniff",
     });
@@ -585,6 +624,14 @@ export class RemoteDevOAuthProvider implements OAuthServerProvider {
     target.searchParams.set("code", code);
     if (params.state !== undefined) {
       target.searchParams.set("state", params.state);
+    }
+    if (googleContinuation) {
+      response.set({
+        "Cache-Control": "no-store",
+        "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'",
+      });
+      response.status(200).type("html").send(renderAuthorizationContinuation(target));
+      return;
     }
     response.redirect(303, target.href);
   }

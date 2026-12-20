@@ -323,4 +323,93 @@ describe("OAuth 2.1 MCP authorization", () => {
     expect(persisted).not.toContain(tokens.access_token);
     expect(persisted).not.toContain(tokens.refresh_token);
   });
+
+  it.each([
+    "https://oauth-redirect.googleusercontent.com",
+    "https://oauth-redirect-test.googleusercontent.com",
+    "https://oauth-redirect-sandbox.googleusercontent.com",
+  ])("returns a secure, explicit continuation for Google OAuth (%s)", async (origin) => {
+    const redirectUri = `${origin}/r/user_bound_custom-mcp-test`;
+    const registration = await fetch(`${baseUrl}/register`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        client_name: "Google",
+        redirect_uris: [redirectUri],
+        token_endpoint_auth_method: "client_secret_post",
+        grant_types: ["authorization_code", "refresh_token"],
+        response_types: ["code"],
+      }),
+    });
+    expect(registration.status).toBe(201);
+    const registered = await registration.json() as { client_id: string; client_secret: string };
+    const codeVerifier = randomBytes(48).toString("base64url");
+    const state = 'google-test-&-"-<state>';
+    const authorizationValues = {
+      client_id: registered.client_id,
+      redirect_uri: redirectUri,
+      response_type: "code",
+      code_challenge: createHash("sha256").update(codeVerifier).digest("base64url"),
+      code_challenge_method: "S256",
+      scope: "mcp:tools",
+      state,
+      resource: resourceUrl,
+    };
+    const login = await fetch(`${baseUrl}/authorize?${form(authorizationValues)}`, { redirect: "manual" });
+    expect(login.status).toBe(200);
+    expect(login.headers.get("content-security-policy")).toContain("form-action 'self';");
+    expect(await login.text()).toContain('action="/authorize"');
+
+    const rejected = await fetch(`${baseUrl}/authorize`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: form({ ...authorizationValues, access_key: "wrong-key" }),
+      redirect: "manual",
+    });
+    expect(rejected.status).toBe(401);
+    expect(await rejected.text()).not.toContain('id="oauth-continue"');
+
+    const approved = await fetch(`${baseUrl}/authorize`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: form({ ...authorizationValues, access_key: "oauth-login-secret" }),
+      redirect: "manual",
+    });
+    expect(approved.status).toBe(200);
+    expect(approved.headers.get("location")).toBeNull();
+    expect(approved.headers.get("cache-control")).toContain("no-store");
+    expect(approved.headers.get("referrer-policy")).toBe("no-referrer");
+    expect(approved.headers.get("content-security-policy")).toContain("form-action 'none'");
+    const html = await approved.text();
+    expect(html).not.toContain("<form");
+    expect(html).not.toContain("<script");
+    expect(html).not.toContain("oauth-login-secret");
+    expect(html).toContain('rel="noreferrer"');
+    const link = html.match(/id="oauth-continue" href="([^"]+)"/);
+    expect(link?.[1]).toBeTruthy();
+    const callback = new URL(link![1]!.replaceAll("&amp;", "&"));
+    expect(callback.origin + callback.pathname).toBe(redirectUri);
+    expect(callback.searchParams.get("state")).toBe(state);
+    const code = callback.searchParams.get("code");
+    expect(code).toBeTruthy();
+    // Never contact Google in this test; exercise the local token endpoint only.
+    const exchange = () => fetch(`${baseUrl}/token`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: form({
+        grant_type: "authorization_code",
+        client_id: registered.client_id,
+        client_secret: registered.client_secret,
+        code: code!,
+        code_verifier: codeVerifier,
+        redirect_uri: redirectUri,
+        resource: resourceUrl,
+      }),
+    });
+    const token = await exchange();
+    expect(token.status).toBe(200);
+    expect(await token.json()).toMatchObject({ access_token: expect.any(String), refresh_token: expect.any(String), scope: "mcp:tools" });
+    expect((await exchange()).status).toBe(400);
+  });
+
 });
